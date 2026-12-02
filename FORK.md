@@ -31,11 +31,11 @@ intent selection.
 `tests/gateway/test_discord_connect.py`.
 
 **Recorded validation:** Discord connect and adjacent gateway/config tests via
-`scripts/run_tests.sh`; real CLI set/get persisted the integer intent value in
-a temporary `HERMES_HOME`. Raw YAML parsing covered explicit zero, configured
-values, missing values, and invalid values.
+`scripts/run_tests.sh`. The Discord SDK received explicit values of zero and
+12345 read from a temporary `config.yaml`. Missing and invalid values kept the
+automatic defaults.
 
-**Last updated:** 2026-09-06
+**Last updated:** 2026-12-02
 
 ### HD002 — Stable model-facing Discord identity
 
@@ -45,18 +45,19 @@ account username, with immutable numeric user ID as the fallback. These paths
 do not use display names or guild nicknames for sender identity. Voice-channel
 turns label the speaker the same way (account username, then the join-time
 name, then the cached user's username), so spoken and typed turns render the
-same pinned session context. Platform lifecycle-hook metadata, including message
-edit/delete events, retains upstream behavior.
+same pinned session context. Channel-history labels retain upstream's tag
+sanitization. Platform lifecycle-hook metadata, including message edit/delete
+events, retains upstream behavior.
 
 **Implementation evidence:** `plugins/platforms/discord/adapter.py`,
 `gateway/run_voice.py`, and
-`tests/gateway/test_discord_{free_response,slash_commands,turn_prompt_parity}.py`.
+`tests/gateway/test_discord_{channel_context_name_tag,free_response,slash_commands,turn_prompt_parity}.py`.
 
 **Recorded validation:** Discord free-response, slash-command, and adjacent
-identity/authorization tests via `scripts/run_tests.sh`, including history labels
-and account-name fallback coverage.
+identity/authorization tests via `scripts/run_tests.sh`, including history tag
+sanitization, numeric ID fallback, and text/voice prompt parity.
 
-**Last updated:** 2026-10-25
+**Last updated:** 2026-12-02
 
 ### HD003 — GPU local voice (KittenTTS and faster-whisper) and browser development support
 
@@ -76,24 +77,25 @@ package). PM's `uv pip check` reader accepts the resulting "requires
 libraries, which still run on Pascal GPUs and R550 drivers; newer cuDNN 9.x
 fails at execution there. torch, which misaki[en] imports, comes from the
 PyTorch CPU index on Linux x86_64, because the default wheel installs a CUDA 13
-cuDNN over the same `nvidia/cudnn` directory. Root JavaScript development
-dependencies also include Playwright.
+cuDNN over the same `nvidia/cudnn` directory. The root pnpm workspace includes
+Playwright as a development dependency.
 
-**Implementation evidence:** `tools/tts_tool_local.py`,
-`tools/transcription_local.py`, `pm/pip_check.py`, `pm/extras.py`,
+**Implementation evidence:** `speech/synthesis/local.py`,
+`speech/transcription/local.py`, `pm/pip_check.py`, `pm/extras.py`,
 `pyproject.toml`, `uv.lock`, `tests/tools/test_tts_kittentts.py`,
-`tests/pm/test_pip_check.py`, `package.json`, and `package-lock.json`.
+`tests/speech/test_fork_cuda_preload.py`, `tests/pm/test_pip_check.py`,
+`package.json`, and `pnpm-lock.yaml`.
 
-**Recorded validation:** KittenTTS, PM pip-check/extras, transcription, and
-project-metadata tests via `scripts/run_tests.sh` (150 passed). Live checks on a
-GTX 1060 (driver 550, CUDA 12.4) went through Hermes's real `text_to_speech_tool`
-and `transcribe_audio`. KittenTTS nano-fp32 ran on `CUDAExecutionProvider` at
-about 0.35 CPU-seconds per warm sentence. faster-whisper medium int8 on CUDA
-transcribed the result correctly. The int8 KittenTTS models (mini, micro) run
-their `ConvInteger` nodes on the CPU under any provider, so only the fp32 model
-offloads.
+**Recorded validation:** Regenerated and verified `uv.lock` with Hermes PM.
+KittenTTS, PM, and speech tests passed via `scripts/run_tests.sh`. A locked
+installation of the voice extras generated speech through `text_to_speech_tool`
+with KittenTTS nano-fp32 on `CUDAExecutionProvider`. `transcribe_audio` recovered
+the sentence with faster-whisper medium int8 on CUDA. The int8 KittenTTS models
+(mini, micro) run their `ConvInteger` nodes on the CPU under any provider, so
+only the fp32 model offloads. Frozen pnpm installation and a Playwright smoke
+test in an isolated Chromium context passed.
 
-**Last updated:** 2026-10-30
+**Last updated:** 2026-12-02
 
 ## Sync Checklist
 
@@ -116,6 +118,32 @@ Project-specific checks every upstream sync runs, in addition to the full test s
 ## Merge History
 
 This is an append-only decision record, newest first, with one entry per upstream sync. It explains past integrations but does not by itself establish a current divergence; use the Divergence Log for that. Sync with upstream only when the user explicitly asks. Do not edit past entries.
+
+### 2026-12-02 — Merge upstream/main into main
+
+**Merge commit:** the commit containing this entry, identified by the parents below.
+**Parents:** `4d7e797c9c184daf2c680635d2d83bcc79b6c0ab` (fork) and
+`638fd4a5d5b8f051b88266cd92ba0cf0e856a68e` (upstream/main).
+
+- Merged 21,498 upstream commits in a single merge. All three divergence IDs
+  survive.
+- Kept upstream's Discord live allowlist refresh and history tag sanitization
+  alongside the fork's exact intent override and account-based sender labels.
+- Carried the voice changes into `speech/`, fixed the relocated CUDA preload
+  import, and retained upstream's PyAV pin. Regenerated `uv.lock` with the
+  fork's ONNX Runtime GPU and CUDA library choices.
+- Adopted upstream's pnpm workspace and added the root Playwright dependency
+  at the version already in upstream's lock.
+
+**Validation:** All 22 repository lint checks passed. The Discord, speech,
+PM, and provider tests passed (1,163 passed, 5 skipped). Upstream's
+install-verifier tests added 38 passes and one skip. The TUI, web dashboard,
+desktop renderer, and English docs site built. The docs site typecheck passed,
+and its build reported broken anchors. A real CLI turn returned the expected
+model reply.
+KittenTTS and faster-whisper completed a CUDA round trip. The isolated voice
+probe used a shorter eSpeak data path after the native library truncated the
+original temporary path. The full Python suite comparison was incomplete.
 
 ### 2026-10-25 — Merge upstream/main into main
 

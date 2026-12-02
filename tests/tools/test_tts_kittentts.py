@@ -16,7 +16,7 @@ def clean_env(monkeypatch):
 @pytest.fixture(autouse=True)
 def clear_kittentts_cache():
     """Reset the module-level model cache between tests."""
-    from tools import tts_tool_local as _tt
+    from speech.synthesis import local as _tt
     _tt._kittentts_model_cache.clear()
     yield
     _tt._kittentts_model_cache.clear()
@@ -50,8 +50,8 @@ def mock_kittentts_module():
 
 class TestGenerateKittenTts:
     def test_model_cache_reuses_backend_and_isolates_other_backends(self, mock_kittentts_module, monkeypatch):
-        import tools.tts_tool_local as local
-        from tools.tts_tool_local import _load_kittentts_model_for_config
+        from speech.synthesis import local
+        from speech.synthesis.local import _load_kittentts_model_for_config
 
         _, factory = mock_kittentts_module
         factory.side_effect = [object(), object()]
@@ -81,7 +81,7 @@ class TestGenerateKittenTts:
         fake_model.generate.assert_called_once()
 
     def test_config_passes_voice_speed_cleantext(self, tmp_path, mock_kittentts_module, monkeypatch):
-        import tools.tts_tool_local as local
+        from speech.synthesis import local
         from tools.tts_tool import _generate_kittentts
 
         moved = []
@@ -108,17 +108,44 @@ class TestGenerateKittenTts:
 
     def test_cuda_backend_refuses_cpu_only_onnxruntime(self, monkeypatch):
         from types import SimpleNamespace
-        from tools.tts_tool_local import _use_cuda_session
+        from speech.synthesis.local import _use_cuda_session
 
         ort = SimpleNamespace(get_available_providers=lambda: ["CPUExecutionProvider"])
         monkeypatch.setitem(sys.modules, "onnxruntime", ort)
         with pytest.raises(RuntimeError, match="onnx-cuda"):
             _use_cuda_session(SimpleNamespace(model=SimpleNamespace(model_path="m.onnx")))
 
+    def test_cuda_session_preloads_libraries_and_rebuilds_session(self, monkeypatch):
+        from types import SimpleNamespace
+        from speech.synthesis.local import _use_cuda_session
 
+        calls = []
+        session = SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+        ort = SimpleNamespace(
+            get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            preload_dlls=lambda: calls.append("preload"),
+            InferenceSession=lambda path, providers: calls.append((path, providers)) or session,
+        )
+        monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+        model = SimpleNamespace(model=SimpleNamespace(model_path="m.onnx"))
 
+        _use_cuda_session(model)
 
+        assert calls == ["preload", ("m.onnx", ["CUDAExecutionProvider"])]
+        assert model.model.session is session
 
+    def test_cuda_session_rejects_cpu_fallback(self, monkeypatch):
+        from types import SimpleNamespace
+        from speech.synthesis.local import _use_cuda_session
+
+        ort = SimpleNamespace(
+            get_available_providers=lambda: ["CUDAExecutionProvider"],
+            InferenceSession=lambda *args, **kwargs: SimpleNamespace(
+                get_providers=lambda: ["CPUExecutionProvider"]),
+        )
+        monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+        with pytest.raises(RuntimeError, match="fell back to CPU"):
+            _use_cuda_session(SimpleNamespace(model=SimpleNamespace(model_path="m.onnx")))
 
 class TestDispatcherBranch:
     def test_kittentts_not_installed_returns_helpful_error(self, monkeypatch, tmp_path):
