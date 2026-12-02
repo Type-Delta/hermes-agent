@@ -186,12 +186,19 @@ class TestListChannels:
     @patch("tools.discord_tool._discord_request")
     def test_list_channels_organized(self, mock_req, monkeypatch):
         monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
-        mock_req.return_value = [
-            {"id": "10", "name": "General", "type": 4, "position": 0, "parent_id": None},
-            {"id": "11", "name": "chat", "type": 0, "position": 0, "parent_id": "10", "topic": "Main chat", "nsfw": False},
-            {"id": "12", "name": "voice", "type": 2, "position": 1, "parent_id": "10", "topic": None, "nsfw": False},
-            {"id": "13", "name": "no-category", "type": 0, "position": 0, "parent_id": None, "topic": None, "nsfw": False},
-        ]
+        responses = {
+            "/guilds/111/channels": [
+                {"id": "10", "name": "General", "type": 4, "position": 0, "parent_id": None},
+                {"id": "11", "name": "chat", "type": 0, "position": 0, "parent_id": "10", "topic": "Main chat", "nsfw": False},
+                {"id": "12", "name": "voice", "type": 2, "position": 1, "parent_id": "10", "topic": None, "nsfw": False},
+                {"id": "13", "name": "no-category", "type": 0, "position": 0, "parent_id": None, "topic": None, "nsfw": False},
+            ],
+            "/guilds/111": {"owner_id": "42", "roles": [{"id": "43", "permissions": "8"}]},
+            "/users/@me": {"id": "44"},
+            "/guilds/111/members/44": {"roles": ["43"]},
+            "/guilds/111/threads/active": {"threads": []},
+        }
+        mock_req.side_effect = lambda method, path, token: responses[path]
         result = json.loads(discord_admin_handler(action="list_channels", guild_id="111"))
         assert result["total_channels"] == 3  # excludes the category itself
         groups = result["channel_groups"]
@@ -328,7 +335,7 @@ class TestRegistration:
     def test_all_actions_covered(self):
         """Core + admin actions should cover all known actions."""
         assert set(_CORE_ACTIONS.keys()) | set(_ADMIN_ACTIONS.keys()) == set(_ACTIONS.keys())
-        assert set(_CORE_ACTIONS.keys()) & set(_ADMIN_ACTIONS.keys()) == set()
+        assert set(_CORE_ACTIONS.keys()) & set(_ADMIN_ACTIONS.keys()) == {"list_guilds", "list_channels"}
 
 
 # ---------------------------------------------------------------------------

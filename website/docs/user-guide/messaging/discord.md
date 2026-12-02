@@ -363,6 +363,9 @@ The existing `DISCORD_BOTS_REQUIRE_INLINE_MENTION=false` environment override is
 
 ### Config File (`config.yaml`)
 
+The fork's `discord.gateway_intents` accepts an exact Discord Gateway Intents
+bitfield. Omit it to let Hermes select the intents automatically.
+
 The `discord` section in `~/.hermes/config.yaml` mirrors the env vars above. Config.yaml settings are applied as defaults — if the equivalent env var is already set, the env var wins.
 
 ```yaml
@@ -728,6 +731,29 @@ gateway:
 ```
 
 Leaving this at `true` on the "primary" gateway keeps the normal behavior — global `/`-menu commands for built-ins and installed skills.
+
+## Reading and sending Discord messages
+
+Enable the `discord` toolset in `hermes tools` for the surfaces where you want
+the agent to use the bot's Discord access. The `discord` tool can:
+
+- `list_guilds` and `list_channels` to find servers, channels, and active threads available to the bot.
+- `list_dms` to find existing DM conversations known to the Hermes profile.
+- `fetch_messages` to read a channel, Discord thread, or existing DM by its channel ID.
+- `send_message` to send up to 2,000 characters of text to a channel ID. The result
+  includes the Discord message ID.
+
+Discord checks the bot's permissions on each request. Tool sends honor
+`discord.allow_mentions`. Use `discord.server_actions` to limit which actions
+the agent can call.
+
+When an incoming Discord reply references a message sent by this tool, Hermes
+can give the agent the ID of the **Hermes conversation** that sent it. `/new`
+starts a new Hermes conversation even in the same Discord channel. The reply
+uses the current conversation's history, and the agent can look up the original
+with `session_search` by session ID when that tool is enabled. The link is kept
+in the profile that sent the message. The reply follows the usual Discord
+mention and authorization settings.
 
 ## Sending Media (inline `MEDIA:` tags)
 

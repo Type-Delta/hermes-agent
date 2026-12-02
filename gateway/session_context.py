@@ -234,6 +234,11 @@ def bound_turn_origin() -> str | None:
     return event.turn_origin() if event is not None else None
 
 
+def bound_turn_event() -> Any:
+    """Return the current admitted event from this turn's own context."""
+    return _SESSION_TURN_EVENT.get()
+
+
 def bound_session_env(name: str) -> str:
     """``get_session_env`` without the ``os.environ`` fallback: ``""`` when THIS context never bound
     *name*, so a caller outside a turn never reads the process's (or another session's) values."""

@@ -97,6 +97,34 @@ test in an isolated Chromium context passed.
 
 **Last updated:** 2026-12-02
 
+### HD006 — Native Discord messaging and reply context
+
+The `discord` tool can list the bot's guilds, visible channels, accessible
+active Discord threads, and existing DMs known to the profile. It can read
+history and send text by Discord channel ID, subject to the bot's permissions,
+the profile's outbound routing, and `discord.server_actions`.
+
+When the tool sends a message during a Hermes turn, the profile records the
+originating Hermes session ID against the Discord message. An admitted native
+reply can give the agent that session ID as per-turn context, including after
+`/new` in the same Discord channel. The reply runs in the receiving session.
+The agent can use `session_search` to retrieve relevant context from the
+originating conversation.
+
+**Implementation evidence:** `tools/discord_tool.py`,
+`gateway/outbound/discord_conversations.py`, `gateway/run_turn_runner.py`,
+`plugins/platforms/discord/inbound_replies.py`, and the Discord tool and
+conversation flow tests.
+
+**Recorded validation:** The registered Discord tool sent to a local Discord
+API stand-in. Replies after a real session reset and across channels received
+the original session ID in model context alongside the current history.
+Session search recovered the prior transcript. Tests cover profile isolation,
+mention policy, and replaying text and image context while keeping the origin
+ID out of the visible transcript.
+
+**Last updated:** 2026-12-02
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.

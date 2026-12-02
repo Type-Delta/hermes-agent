@@ -145,6 +145,9 @@ class MessageEvent:
     # display data only, never a path. Appended for positional compat.
     media_filenames: list[str] = field(default_factory=list)
 
+    # Discord sets this for a native reply from the same channel, even if Discord omitted the quote.
+    reply_to_channel_id: Optional[str] = field(default=None, kw_only=True)
+
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The
@@ -220,13 +223,13 @@ class MessageEvent:
         return mine is not None and mine == other._burst_sender()
 
     def _replies_to_message(self) -> bool:
-        # The quote is what reaches the model; an id alone (a Matrix thread's falling-back
-        # in_reply_to, a Telegram quote nothing could recover) carries no reply context.
-        return bool(self.reply_to_text)
+        # The quote or a verified native reply can supply model context. An id alone
+        # (e.g. a Matrix thread's falling-back in_reply_to) doesn't carry reply context.
+        return bool(self.reply_to_text or (self.reply_to_message_id and self.reply_to_channel_id))
 
     def reply_context(self) -> tuple:
         return (self.reply_to_message_id, self.reply_to_text, self.reply_to_author_id,
-                self.reply_to_author_name, bool(self.reply_to_is_own_message))
+                self.reply_to_author_name, bool(self.reply_to_is_own_message), self.reply_to_channel_id)
 
     def reply_context_conflicts(self, other: "MessageEvent") -> bool:
         """True when both events reply to a message and their reply contexts differ. A merged
@@ -239,7 +242,7 @@ class MessageEvent:
         if self._replies_to_message() or not other._replies_to_message():
             return
         (self.reply_to_message_id, self.reply_to_text, self.reply_to_author_id,
-         self.reply_to_author_name, self.reply_to_is_own_message) = other.reply_context()
+         self.reply_to_author_name, self.reply_to_is_own_message, self.reply_to_channel_id) = other.reply_context()
 
     def absorb_debounced_text(self, other: "MessageEvent") -> None:
         """This held (debounced) turn now carries *other*'s text as well."""

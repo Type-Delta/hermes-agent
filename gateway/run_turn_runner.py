@@ -1089,6 +1089,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         """Run the turn with the per-session gateway approval callback registered: dangerous-command
         approval blocks the agent thread (mirrors CLI input()); the callback bridges sync→async."""
         from gateway.run import _wrap_current_message_with_observed_context
+        from agent.turn_context import scoped_reply_origin_note
+        from gateway.outbound.discord_conversations import outbound_reply_note
+        from gateway.session_context import bound_turn_event
         from approval.gate import register_gateway_notify, unregister_gateway_notify
         from approval.context import reset_current_session_key, set_current_session_key
         ctx = self._ctx
@@ -1148,7 +1151,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 agent._silence_marker_needs_reply = not silence_allowed(
                     ctx.persist_user_display_kind, ctx.reply_expected)
                 try:
-                    result = agent.run_conversation(api_message, **kwargs)
+                    with scoped_reply_origin_note(agent, outbound_reply_note(bound_turn_event())):
+                        result = agent.run_conversation(api_message, **kwargs)
                 finally:
                     agent._silence_marker_needs_reply = False
             if captured is not None:

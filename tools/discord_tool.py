@@ -1,9 +1,9 @@
-"""Discord server introspection and management tool (REST API + bot token).
+"""Discord conversation and server tools (REST API + bot token).
 
 The model-visible schema is filtered by two gates: privileged intents from GET /applications/@me
 (search_members / member_info need GUILD_MEMBERS; fetch_messages / list_pins are annotated when
-MESSAGE_CONTENT is missing) and the ``discord.server_actions`` config allowlist. Per-guild
-permissions are NOT pre-checked — a call-time 403 is mapped to guidance by :func:`_enrich_403`.
+MESSAGE_CONTENT is missing) and the ``discord.server_actions`` config allowlist. Channel discovery
+filters for VIEW_CHANNEL. A call-time 403 is mapped to guidance by :func:`_enrich_403`.
 """
 
 import functools
@@ -20,6 +20,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agent.secret_scope import get_secret
+from gateway.channel_directory import _build_from_sessions, load_directory
+from gateway.outbound.discord_conversations import record_outbound_message
+from gateway.outbound.send import send_message_tool
+from gateway.platforms.helpers import (
+    DISCORD_CHANNEL_OBFUSCATED_FLAG,
+    DISCORD_OBFUSCATED_CHANNEL_NAME,
+)
 from tools.registry import registry, tool_error
 
 logger = logging.getLogger(__name__)
@@ -100,6 +107,9 @@ def _discord_request(
 _CHANNEL_TYPE_NAMES = {
     0: "text", 2: "voice", 4: "category", 5: "announcement", 10: "announcement_thread",
     11: "public_thread", 12: "private_thread", 13: "stage", 15: "forum", 16: "media"}
+
+_MAX_POST_LENGTH = 2000
+_MEDIA_DIRECTIVE = re.compile(r"MEDIA:|\[\[(?:audio_as_voice|as_document)\]\]", re.IGNORECASE)
 
 
 def _channel_type_name(type_id: int) -> str:
@@ -288,9 +298,15 @@ def _server_info(token: str, guild_id: str, **_kwargs: Any) -> str:
 
 
 def _list_channels(token: str, guild_id: str, **_kwargs: Any) -> str:
-    """All channels grouped by category (uncategorized first), each sorted by position."""
+    """Group visible channels by category and report accessible active threads."""
     _validate_snowflake(guild_id, "guild_id")
-    channels = _discord_request("GET", f"/guilds/{guild_id}/channels", token)
+    guild_id = str(guild_id)
+    # Discord's guild endpoint filters for VIEW_CHANNEL and includes visible categories.
+    channels = [
+        ch for ch in _discord_request("GET", f"/guilds/{guild_id}/channels", token)
+        if ch.get("name") != DISCORD_OBFUSCATED_CHANNEL_NAME
+        and not ((ch.get("flags") or 0) & DISCORD_CHANNEL_OBFUSCATED_FLAG)
+    ]
     cats = sorted((ch for ch in channels if ch["type"] == 4), key=lambda c: c.get("position", 0))
     groups: dict[Optional[str], list[dict[str, Any]]] = {None: [], **{c["id"]: [] for c in cats}}
     for ch in channels:
@@ -304,7 +320,54 @@ def _list_channels(token: str, guild_id: str, **_kwargs: Any) -> str:
         group.sort(key=lambda c: c["position"])
     result = [{"category": None, "channels": groups[None]}] if groups[None] else []
     result += [{"category": {"id": c["id"], "name": c["name"]}, "channels": groups[c["id"]]} for c in cats]
-    return json.dumps({"channel_groups": result, "total_channels": sum(len(g["channels"]) for g in result)})
+    visible_ids = {ch["id"] for ch in channels}
+    active_threads = _discord_request("GET", f"/guilds/{guild_id}/threads/active", token)["threads"]
+    return json.dumps({
+        "channel_groups": result,
+        "total_channels": sum(len(g["channels"]) for g in result),
+        "active_threads": [
+            {"id": thread["id"], "name": thread.get("name", ""), "type": _channel_type_name(thread["type"]),
+             "parent_id": thread["parent_id"]}
+            for thread in active_threads if thread.get("parent_id") in visible_ids
+        ],
+    })
+
+
+def _list_dms(token: str, **_kwargs: Any) -> str:
+    """Find DMs known to this profile and confirm the current bot can still access them."""
+    cached = load_directory().get("platforms", {}).get("discord", [])
+    candidates: dict[str, str] = {}
+    for entry in [*cached, *_build_from_sessions("discord")]:
+        channel_id = str(entry.get("id", "")).split(":", 1)[0]
+        if entry.get("type") == "dm" and _SNOWFLAKE_RE.fullmatch(channel_id):
+            candidates.setdefault(channel_id, entry.get("name") or channel_id)
+
+    dms = []
+    for channel_id, name in candidates.items():
+        try:
+            channel = _discord_request("GET", f"/channels/{channel_id}", token)
+        except DiscordAPIError as exc:
+            if exc.status not in (403, 404):
+                raise
+            continue
+        if channel.get("type") == 1:
+            dms.append({"id": channel_id, "name": name})
+    return _listing("dms", dms)
+
+
+def _send_message(channel_id: str, message: str, **_kwargs: Any) -> str:
+    """Send one text message through the existing outbound routing and egress checks."""
+    _validate_snowflake(channel_id, "channel_id")
+    if not isinstance(message, str) or not message.strip() or len(message) > _MAX_POST_LENGTH:
+        return tool_error(f"Message must contain 1 to {_MAX_POST_LENGTH} characters of text.")
+    if _MEDIA_DIRECTIVE.search(message):
+        return tool_error("Discord send_message accepts text without media directives.")
+    response = send_message_tool({"target": f"discord:{channel_id}", "message": message}, respect_discord_mentions=True)
+    result = json.loads(response)
+    if result.get("success") and result.get("message_id") and not result.get("delivery_unconfirmed"):
+        destination = result.get("thread_id") or result.get("chat_id") or channel_id
+        record_outbound_message(str(destination), str(result["message_id"]))
+    return response
 
 
 def _channel_info(token: str, channel_id: str, **_kwargs: Any) -> str:
@@ -420,12 +483,14 @@ _remove_role = _mutation(
 _ACTION_MANIFEST = [
     ("list_guilds", _list_guilds, "()", "list servers the bot is in"),
     ("server_info", _server_info, "(guild_id)", "server details + member counts"),
-    ("list_channels", _list_channels, "(guild_id)", "all channels grouped by category"),
+    ("list_channels", _list_channels, "(guild_id)", "visible channels grouped by category and accessible active threads"),
+    ("list_dms", _list_dms, "()", "existing bot DM channels known to this Hermes profile"),
     ("channel_info", _channel_info, "(channel_id)", "single channel details"),
     ("list_roles", _list_roles, "(guild_id)", "roles sorted by position"),
     ("member_info", _member_info, "(guild_id, user_id)", "lookup a specific member"),
     ("search_members", _search_members, "(guild_id, query)", "find members by name prefix"),
-    ("fetch_messages", _fetch_messages, "(channel_id)", "recent messages; optional before/after snowflakes"),
+    ("fetch_messages", _fetch_messages, "(channel_id)", "recent messages in a channel, thread, or DM; optional before/after IDs"),
+    ("send_message", _send_message, "(channel_id, message)", "post one text message to a channel, thread, or DM"),
     ("list_pins", _list_pins, "(channel_id)", "pinned messages in a channel"),
     ("pin_message", _pin_message, "(channel_id, message_id)", "pin a message"),
     ("unpin_message", _unpin_message, "(channel_id, message_id)", "unpin a message"),
@@ -439,11 +504,12 @@ _REQUIRED_PARAMS: dict[str, list[str]] = {
     name: [p.strip() for p in sig.strip("()").split(",") if p.strip()]
     for name, _fn, sig, _desc in _ACTION_MANIFEST}
 
-# Two tools share one action table: ``discord`` (core, the participation trio every bot
-# user wants) and ``discord_admin`` (everything else).
-_CORE_ACTION_NAMES = frozenset({"fetch_messages", "search_members", "create_thread"})
+# Both tools offer guild and channel discovery. The other actions belong to one tool.
+_SHARED_ACTION_NAMES = frozenset({"list_guilds", "list_channels"})
+_CORE_ONLY_ACTION_NAMES = frozenset({"fetch_messages", "search_members", "create_thread", "list_dms", "send_message"})
+_CORE_ACTION_NAMES = _CORE_ONLY_ACTION_NAMES | _SHARED_ACTION_NAMES
 _CORE_ACTIONS = {k: v for k, v in _ACTIONS.items() if k in _CORE_ACTION_NAMES}
-_ADMIN_ACTIONS = {k: v for k, v in _ACTIONS.items() if k not in _CORE_ACTION_NAMES}
+_ADMIN_ACTIONS = {k: v for k, v in _ACTIONS.items() if k not in _CORE_ONLY_ACTION_NAMES}
 
 # Actions that require the GUILD_MEMBERS privileged intent.
 _INTENT_GATED_MEMBERS = frozenset({"member_info", "search_members"})
@@ -492,15 +558,14 @@ _TOOL_DESCRIPTIONS = {
         "per-guild permission (e.g. MANAGE_ROLES for add_role).",
     ),
     "discord": (
-        "Read and participate in a Discord server.",
-        "Use the channel_id from the current conversation context. "
-        "Use search_members to look up user IDs by name prefix.",
+        "Read and participate in Discord servers, threads, and bot DMs.",
+        "Use the exact channel ID, thread ID, or DM channel ID for the intended destination.",
     ),
 }
 
 _SCHEMA_PROPERTIES: dict[str, Any] = {
     "guild_id": {"type": "string", "description": "Discord server (guild) ID."},
-    "channel_id": {"type": "string", "description": "Discord channel ID."},
+    "channel_id": {"type": "string", "description": "Discord channel, thread, or DM channel ID."},
     "user_id": {"type": "string", "description": "Discord user ID."},
     "role_id": {"type": "string", "description": "Discord role ID."},
     "message_id": {"type": "string", "description": "Discord message ID."},
@@ -544,12 +609,19 @@ def _build_schema(
     if affected_actions and caps.get("detected") and caps.get("has_message_content") is False:
         content_note = _CONTENT_NOTE.format(names=" and ".join(sorted(affected_actions)))
     lead, guidance = _TOOL_DESCRIPTIONS.get(tool_name, _TOOL_DESCRIPTIONS["discord"])
+    properties = {"action": {"type": "string", "enum": actions}, **_SCHEMA_PROPERTIES}
+    if "send_message" in actions:
+        properties["message"] = {
+            "type": "string",
+            "maxLength": _MAX_POST_LENGTH,
+            "description": "Plain message text for send_message.",
+        }
     return {
         "name": tool_name,
         "description": f"{lead}\n\nAvailable actions:\n{manifest_block}\n\n{guidance}{content_note}",
         "parameters": {
             "type": "object",
-            "properties": {"action": {"type": "string", "enum": actions}, **_SCHEMA_PROPERTIES},
+            "properties": properties,
             "required": ["action"]}}
 
 
@@ -572,7 +644,7 @@ _NO_MANAGE_MESSAGES = "Bot lacks MANAGE_MESSAGES permission in this channel"
 _VIEW_HISTORY = "Bot cannot view this channel (missing VIEW_CHANNEL or READ_MESSAGE_HISTORY)."
 _ROLE_HIERARCHY = "Either the bot lacks MANAGE_ROLES, or the target role sits higher than the bot's highest role."
 
-# Per-action guidance for a call-time 403 (per-guild permissions are never pre-checked).
+# Per-action guidance for a call-time 403.
 _ACTION_403_HINT = {
     "pin_message": (
         f"{_NO_MANAGE_MESSAGES}. "
@@ -606,7 +678,7 @@ def check_discord_tool_requirements() -> bool:
 
 # ── handlers ─────────────────────────────────────────────────────────────────
 _HANDLER_DEFAULTS = {
-    "guild_id": "", "channel_id": "", "user_id": "", "role_id": "", "message_id": "", "query": "",
+    "guild_id": "", "channel_id": "", "user_id": "", "role_id": "", "message_id": "", "message": "", "query": "",
     "name": "", "limit": 50, "before": "", "after": "", "auto_archive_duration": 1440}
 
 
@@ -642,7 +714,6 @@ def _run_discord_action(action: str, valid_actions: dict[str, Any], tool_label: 
         return tool_error(f"Unexpected error: {e}")
 
 
-# ``discord`` = core participation trio; ``discord_admin`` = server management.
 discord_core = functools.partial(_run_discord_action, valid_actions=_CORE_ACTIONS, tool_label="discord")
 discord_admin_handler = functools.partial(
     _run_discord_action, valid_actions=_ADMIN_ACTIONS, tool_label="discord_admin")

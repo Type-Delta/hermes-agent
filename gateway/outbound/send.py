@@ -36,13 +36,13 @@ def prepare_send_message_platforms() -> None:
     discover_plugins()
 
 
-def send_message_tool(args, **kw):
+def send_message_tool(args, *, respect_discord_mentions=False, **kw):
     """Handle cross-channel send_message tool calls."""
     action = args.get("action", "send")
     if action != "send":
         return tool_error(f"Unknown action '{action}': send_message only sends. "
                           "List targets with `hermes send --list`.")
-    return _handle_send(args)
+    return _handle_send(args, respect_discord_mentions=respect_discord_mentions)
 
 
 def _resolve_tool_target(target: str, *, pass_unresolved_references: bool = False):
@@ -145,7 +145,18 @@ def _authorize_relay_target(platform_name: str, chat_id, thread_id=None, *,
         )
 
 
-def _handle_send(args):
+def _send_handler_kwargs(entry, platform_name, args, respect_discord_mentions):
+    # Only custom handlers receive the typed request. WhatsApp's standalone policy supports mentions.
+    kwargs = {"args": args} if entry is not None and entry.send_message_handler is not None else {}
+    if respect_discord_mentions and platform_name == "discord":
+        kwargs["respect_discord_mentions"] = True
+    mentions = args.get("mentions")
+    if mentions and entry is not None and entry.standalone_send is not None and entry.standalone_send.mentions:
+        kwargs["mentions"] = [mentions] if isinstance(mentions, str) else list(mentions)
+    return kwargs
+
+
+def _handle_send(args, *, respect_discord_mentions=False):
     target, message = args.get("target", ""), args.get("message", "")
     if not target or not message:
         return tool_error("Both 'target' and 'message' are required")
@@ -210,13 +221,7 @@ def _handle_send(args):
         return tool_error(_relay_denial)
 
     try:
-        # Only custom plugin handlers receive the complete typed request. ``mentions`` is only for platforms
-        # whose StandaloneSendPolicy declares it (WhatsApp; the CLI rejects it elsewhere); other platforms'
-        # standalone senders don't accept the kwarg.
-        handler_args = {"args": args} if entry is not None and entry.send_message_handler is not None else {}
-        mentions = args.get("mentions")
-        if mentions and entry is not None and entry.standalone_send is not None and entry.standalone_send.mentions:
-            handler_args["mentions"] = [mentions] if isinstance(mentions, str) else list(mentions)
+        handler_args = _send_handler_kwargs(entry, platform_name, args, respect_discord_mentions)
         result = run_async(_send_to_platform(platform, pconfig, chat_id, cleaned_message, thread_id=thread_id,
                                              media_files=media_files, force_document=force_document_attachments,
                                              **handler_args))
@@ -597,7 +602,7 @@ def _standalone_send_policy(platform_name):
 
 
 async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files, *, thread_id,
-                                  max_len, force_document, mentions=None):
+                                  max_len, force_document, mentions=None, respect_discord_mentions=False):
     """Chunked send through a plugin's standalone_sender_fn; one captionable file + short text
     rides as the media caption. WhatsApp re-pings recipients on every message that carries
     ``mentions``, so only the first payload of a logical send gets them."""
@@ -607,6 +612,8 @@ async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chun
     if err:
         return err
     extra = {"force_document": force_document} if policy.forward_force_document else {}
+    if respect_discord_mentions:
+        extra["respect_discord_mentions"] = True
     first_only = {"mentions": mentions} if mentions else {}
     empty_media = [] if policy.empty_list_between_chunks else None
     if policy.captionable:
@@ -674,7 +681,7 @@ _MEDIA_PLATFORMS_NOTE = "telegram, discord, matrix, weixin, signal, feishu, what
 
 
 async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None,
-                            force_document=False, mentions=None, args=None, notify=None):
+                            force_document=False, mentions=None, args=None, notify=None, *, respect_discord_mentions=False):
     """Route to the platform sender, chunking long text with the adapters' splitter. Order matters:
     Telegram (chunks itself), plugin standalone sends, native chunked, generic text."""
     from gateway.config import Platform
@@ -692,7 +699,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if policy is not None and (policy.all_sends or (policy.mentions and mentions) or (media_files and policy.media)):
         return await _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files,
                                              thread_id=thread_id, max_len=max_len, force_document=force_document,
-                                             mentions=mentions)
+                                             mentions=mentions, respect_discord_mentions=respect_discord_mentions)
     route = _CHUNKED_ROUTES.get(platform_name) or (
         _MEDIA_VIA_ADAPTER_ROUTE if policy is not None and policy.media_via_adapter else None)
     if route is not None and (media_files or not route[0]):

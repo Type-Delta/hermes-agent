@@ -13,7 +13,8 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -41,6 +42,32 @@ from agent.usage_anchor import anchored_context_tokens, restore_usage_anchor
 from agent.turn_author import parse_turn_author
 
 logger = logging.getLogger(__name__)
+
+_reply_origin: ContextVar[tuple[Any, str | None] | None] = ContextVar("reply_origin", default=None)
+
+
+@contextmanager
+def scoped_reply_origin_note(agent: Any, note: str | None):
+    """Bind a private reply note to one agent invocation, including its model retries."""
+    token = _reply_origin.set((agent, note))
+    try:
+        yield
+    finally:
+        _reply_origin.reset(token)
+
+
+def _reply_origin_note(agent: Any) -> str | None:
+    binding = _reply_origin.get()
+    return binding[1] if binding is not None and binding[0] is agent else None
+
+
+def _image_reply_api_parts(content: list[Any], note: str) -> list[Any]:
+    """Add context to the API copy's text block so image replay can reproduce it."""
+    for i, part in enumerate(content):
+        if isinstance(part, dict) and part.get("type") == "text":
+            text = f"{part.get('text', '')}\n\n{note}"
+            return [*content[:i], {**part, "text": text}, *content[i + 1:]]
+    return [{"type": "text", "text": note}, *content]
 
 
 def _str_attr(agent: Any, name: str) -> str:
@@ -986,8 +1013,6 @@ def _merge_gateway_notes(
                           consume_surface_switch_note(agent),
                           consume_skills_index_note(agent)) if part
     )
-    if not _turn_notes:
-        return plugin_user_context
     _gw_turn_content = (
         messages[current_turn_user_idx].get("content")
         if 0 <= current_turn_user_idx < len(messages)
@@ -995,12 +1020,11 @@ def _merge_gateway_notes(
         else None
     )
     if isinstance(_gw_turn_content, list):
-        _stamp_typed_ask_once(agent, messages[current_turn_user_idx])
-        append_notes_to_multimodal_content(_gw_turn_content, _turn_notes)
+        if _turn_notes:
+            _stamp_typed_ask_once(agent, messages[current_turn_user_idx])
+            append_notes_to_multimodal_content(_gw_turn_content, _turn_notes)
         return plugin_user_context
-    return (
-        plugin_user_context + "\n\n" + _turn_notes if plugin_user_context else _turn_notes
-    )
+    return "\n\n".join(part for part in (plugin_user_context, _turn_notes, _reply_origin_note(agent)) if part)
 
 
 def _bind_interrupt_scope(agent: Any, ra) -> None:
@@ -1104,11 +1128,15 @@ def _stamp_api_content_sidecar(
     _turn_user_msg = messages[current_turn_user_idx]
     live_content = _turn_user_msg.get("content")
     from agent.session_persistence import _persist_lock, durable_user_row_content
+    from session_rules.turns import _durable_content
+    if isinstance(live_content, list):
+        if not (note := _reply_origin_note(agent)):
+            return
+        composed = _durable_content(_image_reply_api_parts(live_content, note))
+    else:
+        composed = compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context)
     # Match the row the flush wrote (persist override = clean transcript), not the live bytes.
-    durable_content, _api_content = durable_user_row_content(
-        agent, _turn_user_msg, live_content,
-        compose_user_api_content(live_content or "", ext_prefetch_cache, plugin_user_context),
-    )
+    durable_content, _api_content = durable_user_row_content(agent, _turn_user_msg, live_content, composed)
     if _api_content is None or _api_content == durable_content:
         return
     _turn_user_msg["api_content"] = _api_content
@@ -1134,6 +1162,8 @@ def _stamp_api_content_sidecar(
         from agent.agent_init_session import agent_interface
         _store = agent_interface(agent)
         _db = _store.messages if _store is not None else _db
+        if isinstance(durable_content, list) and not _in_place_compacted:
+            durable_content = _durable_content(durable_content)
         try:
             if isinstance(_row_id, int):
                 _db.set_message_api_content(agent.session_id, _row_id, durable_content, _api_content)
@@ -1405,6 +1435,9 @@ def build_turn_context(
                 agent, messages[current_turn_user_idx], ext_prefetch_cache, plugin_user_context,
                 preflight_compressed=compaction.compressed,
             )
+            _stamp_api_content_sidecar(
+                agent, messages, current_turn_user_idx, "", "", preflight_compressed=compaction.compressed,
+            )
         elif not moa_active and getattr(agent, "api_mode", None) != "codex_app_server":
             _stamp_api_content_sidecar(
                 agent, messages, current_turn_user_idx, ext_prefetch_cache,
@@ -1496,7 +1529,9 @@ def build_api_messages(
         # Inject ephemeral context (memory prefetch + pre_llm_call user hooks)
         # at API time only; `messages` is untouched beyond the api_content stamp.
         if msg is current_turn_message and msg.get("role") == "user":
-            if isinstance(_api_content, str) and _api_content:
+            if isinstance(api_msg.get("content"), list) and (note := _reply_origin_note(agent)):
+                api_msg["content"] = _image_reply_api_parts(api_msg["content"], note)
+            elif isinstance(_api_content, str) and _api_content:
                 # Reuse the prologue's stamp so sidecar and wire cannot drift
                 # and every pass this turn sends identical bytes.
                 api_msg["content"] = _api_content

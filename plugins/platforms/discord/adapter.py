@@ -71,16 +71,6 @@ def _format_discord_markdown_link(label: str, url: str) -> str:
     return f"[{escaped_label}](<{escaped_url}>)"
 
 
-class _Snowflake:
-    """``.id``-only Snowflake stand-in for ``channel.history(before=...)``; avoids
-    ``discord.Object``, which stubbed discord test doubles cannot build."""
-
-    __slots__ = ("id",)
-
-    def __init__(self, id: int) -> None:
-        self.id = id
-
-
 VALID_THREAD_AUTO_ARCHIVE_MINUTES = {60, 1440, 4320, 10080}
 _DISCORD_COMMAND_SYNC_POLICIES = {"safe", "bulk", "off"}
 _DISCORD_COMMAND_SYNC_STATE_SUBDIR = "gateway"
@@ -623,20 +613,8 @@ def check_discord_requirements() -> bool:
     return True
 
 
-def _build_allowed_mentions(extra: Optional[dict] = None):
-    """Build Discord ``AllowedMentions`` denying @everyone/@here/roles by default (any LLM output
-    with ``@everyone`` would otherwise ping the server); user / replied-user pings stay on.
-
-    Override via ``discord.allow_mentions.*`` in config.yaml (``extra["allow_mentions"]``, per profile)
-    or env — a secondary multiplex profile never sees the default profile's env (#72348):
-
-        DISCORD_ALLOW_MENTION_EVERYONE      default false  — @everyone + @here
-        DISCORD_ALLOW_MENTION_ROLES         default false  — @role pings
-        DISCORD_ALLOW_MENTION_USERS         default true   — @user pings
-        DISCORD_ALLOW_MENTION_REPLIED_USER  default true   — reply-ping author
-    """
-    if not DISCORD_AVAILABLE:
-        return None
+def _discord_mention_options(extra: Optional[dict]) -> dict[str, bool]:
+    """Resolve the profile's mention policy for model-authored messages."""
     configured = (extra or {}).get("allow_mentions")
     configured = configured if isinstance(configured, dict) else {}
 
@@ -648,12 +626,18 @@ def _build_allowed_mentions(extra: Optional[dict] = None):
             return default
         return raw if isinstance(raw, bool) else str(raw).strip().lower() in {"true", "1", "yes", "on"}
 
-    return discord.AllowedMentions(
-        everyone=_b("DISCORD_ALLOW_MENTION_EVERYONE", "everyone", False),
-        roles=_b("DISCORD_ALLOW_MENTION_ROLES", "roles", False),
-        users=_b("DISCORD_ALLOW_MENTION_USERS", "users", True),
-        replied_user=_b("DISCORD_ALLOW_MENTION_REPLIED_USER", "replied_user", True),
-    )
+    return {
+        "everyone": _b("DISCORD_ALLOW_MENTION_EVERYONE", "everyone", False),
+        "roles": _b("DISCORD_ALLOW_MENTION_ROLES", "roles", False),
+        "users": _b("DISCORD_ALLOW_MENTION_USERS", "users", True),
+        "replied_user": _b("DISCORD_ALLOW_MENTION_REPLIED_USER", "replied_user", True),
+    }
+
+
+def _build_allowed_mentions(extra: Optional[dict] = None):
+    if DISCORD_AVAILABLE:
+        return discord.AllowedMentions(**_discord_mention_options(extra))
+    return None
 
 
 def _discord_ready_timeout_seconds() -> float:
@@ -1203,6 +1187,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in {"true", "1", "yes", "on"}
 
 
+from plugins.platforms.discord.inbound_replies import Snowflake, reply_fields, reply_target
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin
 from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,
@@ -5097,7 +5082,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 # `before` is exclusive; anchor at target_id + 1 to include the target. A
                 # minimal ``.id`` shim (not discord.Object) works under stubbed discord too.
                 try:
-                    _before_obj = _Snowflake(int(reply_target_id) + 1)
+                    _before_obj = Snowflake(int(reply_target_id) + 1)
                 except (ValueError, TypeError):
                     _before_obj = before
                 async for msg in channel.history(
@@ -5890,19 +5875,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return MessageType.VOICE if self._is_discord_voice_message_attachment(att) else MessageType.AUDIO
         return MessageType.DOCUMENT
 
-    @staticmethod
-    def _reply_target(reference: Any) -> Optional[Any]:
-        """Something with ``.id`` for the replied-to message; duck-typed (test doubles mock ``discord``),
-        falling back to a bare snowflake from ``reference.message_id``."""
-        _resolved = getattr(reference, "resolved", None)
-        if getattr(_resolved, "id", None) is not None:
-            return _resolved
-        _ref_mid = getattr(reference, "message_id", None)
-        if _ref_mid is not None:
-            with suppress(ValueError, TypeError):
-                return _Snowflake(int(_ref_mid))
-        return None
-
     async def _handle_message(
         self, message: DiscordMessage, role_authorized: bool = False, *, recovered: bool = False,
     ) -> bool:
@@ -5979,6 +5951,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return False
         # Auto-thread: isolate each @mention in a text channel into its own thread (Slack-style).
         auto_threaded_channel = None
+        is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels = self._get_no_thread_channels()
             # Voice-linked and reply exclusions live in the auto-thread gate below, not in skip_thread.
@@ -5986,7 +5959,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 is_free_channel and not self._discord_free_response_auto_thread()
             )
             auto_thread = self._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true", truthy=True)
-            is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
             if auto_thread and not skip_thread and not is_voice_linked_channel and not is_reply_message:
                 thread = await self._auto_create_thread(message)
                 if thread:
@@ -6081,7 +6053,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if (_has_mention_gap or is_thread or _is_reply) and auto_threaded_channel is None:
                 _backfill_text = await self._fetch_channel_context(
                     message.channel, before=message,
-                    reply_target=self._reply_target(message.reference) if _is_reply else None,
+                    reply_target=reply_target(message.reference) if _is_reply else None,
                 )
                 if _backfill_text:
                     _channel_context = _backfill_text
@@ -6101,17 +6073,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         _chan_id = str(getattr(_chan, "id", ""))
         _skills = self._resolve_channel_skills(_chan_id, _parent_id or None)
         _channel_prompt = self._resolve_channel_prompt(_chan_id, _parent_id or None)
-        reply_to_id = None
-        reply_to_text = None
-        if message.reference:
-            reply_to_id = str(message.reference.message_id)
-            if message.reference.resolved:
-                reply_to_text = getattr(message.reference.resolved, "content", None) or None
+        reply_to_id, reply_to_text, reply_to_channel_id = reply_fields(
+            message.reference, _chan.id, is_native_reply=is_reply_message,
+        )
         event = MessageEvent(
             text=event_text, message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.id), media_urls=media_urls, media_types=media_types,
             media_text_inlined=media_text_inlined,
-            reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
+            reply_to_message_id=reply_to_id, reply_to_text=reply_to_text, reply_to_channel_id=reply_to_channel_id,
             timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
             channel_context=_channel_context,
         )
@@ -6797,9 +6766,21 @@ async def _standalone_is_forum(aiohttp, chat_id: str, json_headers: dict, sess_k
     return is_forum
 
 
+def _standalone_text_payload(message: str, pconfig, respect_discord_mentions: bool) -> dict[str, Any]:
+    payload: dict[str, Any] = {"content": message}
+    if respect_discord_mentions:
+        options = _discord_mention_options(getattr(pconfig, "extra", None))
+        payload["allowed_mentions"] = {
+            "parse": [name for name in ("everyone", "roles", "users") if options[name]],
+            "replied_user": options["replied_user"],
+        }
+    return payload
+
+
 async def _standalone_send(
     pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
     media_files: Optional[list] = None, force_document: bool = False, caption: Optional[str] = None,
+    respect_discord_mentions: bool = False,
 ) -> dict[str, Any]:
     """Send via Discord REST without a live gateway adapter (token: ``pconfig.token`` then env var). Forum
     channels (type 15) reject ``POST /messages``: a thread post is created via ``POST /channels/{id}/threads``
@@ -6821,6 +6802,7 @@ async def _standalone_send(
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
         auth_headers = {"Authorization": f"Bot {token}"}
         json_headers = {**auth_headers, "Content-Type": "application/json"}
+        text_payload = _standalone_text_payload(message, pconfig, respect_discord_mentions)
         media_files = media_files or []
         warnings = []
         if thread_id:
@@ -6858,7 +6840,7 @@ async def _standalone_send(
                         # No media: JSON POST creates the thread with the text starter.
                         data, err = await _post_paced(
                             session, thread_url, _standalone_response_json_or_error, "Discord forum thread creation error",
-                            headers=json_headers, json={"name": thread_name, "message": {"content": message}}, **_req_kw)
+                            headers=json_headers, json={"name": thread_name, "message": text_payload}, **_req_kw)
                     if err:  # paced: a 429 waits retry_after and retries instead of dropping the post
                         return err
                 thread_id_created = data.get("id")
@@ -6874,7 +6856,7 @@ async def _standalone_send(
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
             if message.strip() or not media_files:
                 last_data, err = await _post_paced(session, url, _standalone_response_json_or_error, "Discord API error",
-                                                   headers=json_headers, json={"content": message}, **_req_kw)
+                                                   headers=json_headers, json=text_payload, **_req_kw)
                 if err:  # paced: a 429 waits retry_after and retries, so a long split never floods (#152012)
                     return err
             # One multipart upload per file; a MEDIA:<path> caption rides as the attachment message's

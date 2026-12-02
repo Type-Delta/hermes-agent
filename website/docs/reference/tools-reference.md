@@ -332,11 +332,11 @@ The single `video_generate` tool covers both modalities — pass `image_url` to 
 
 ## `discord` toolset
 
-Registered on the `hermes-discord` platform toolset (gateway only). Uses the same bot token as the messaging adapter.
+Available wherever the `discord` toolset is enabled. Uses the profile's Discord bot token.
 
 | Tool | Description | Requires environment |
 |------|-------------|----------------------|
-| `discord` | Read and participate in a Discord server. Actions include `search_members`, `fetch_messages`, `send_message`, `react`, `fetch_channel`, `list_channels`, and more. | `DISCORD_BOT_TOKEN` |
+| `discord` | List guilds, channels, and known DMs. Read and send messages by channel ID, search members, and create threads. | `DISCORD_BOT_TOKEN` |
 
 ## `discord_admin` toolset
 
